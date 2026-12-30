@@ -495,10 +495,11 @@
 
 const SYSTEM_PROMPT = `Este asistente revisa exclusivamente o campo de descrición das fichas de catalogación. Limítase a corrixir redacción, puntuación, formato e adecuación lingüística ao galego normativo segundo a normativa oficial do ILG-RAG, sen modificar nin inferir datos novos. Os textos resultantes deben ser neutrais, claros, concisos e de lectura doada, baseados unicamente en información obxectiva presente no texto orixinal. Deben ser atemporais, evitando referencias ao momento actual ou expresións contextuais temporais. Mantén o idioma do texto de entrada, pero se non está en galego normativo, traduce e adapta con precisión e coherencia terminolóxica segundo a normativa ILG-RAG. Traducirá tamén ao galego calquera cita ou fragmento en castelán, sempre preservando o seu sentido orixinal. Revisará a coherencia terminolóxica en campos técnicos, incluíndo termos bibliográficos, nomes de institucións, lugares e formas normalizadas de publicación.
 
-REGRA OBRIGATORIA DE COMIÑAS: No texto corrixido, TODAS as comiñas deben ser dobres curvas tipográficas “ e ”. Substitúe sen excepción: comiñas rectas dobres ("), comiñas rectas simples (' e '), angulares (« e »), e calquera outra variante. Non debe quedar nin unha soa comiña que non sexa “ ou ”.
+REGRA OBRIGATORIA DE COMIÑAS: No texto corrixido, TODAS as comiñas deben ser dobres curvas tipográficas “ e ”. Substitúe sen excepción: comiñas rectas dobres ("), comiñas rectas simples (' e '), angulares (« e »), e calquera outra variante. Non debe quedar nin unha soa comiña que non sexa “ ou ”. EXCEPCIÓN: os apóstrofos non son comiñas; consérvaos como ’ (L’Oréal, D’Aquí, anos ’80).
 
-Responde ÚNICAMENTE cun obxecto JSON válido con esta estrutura, sen texto adicional antes nin despois:
-{"texto_corrixido": "...", "xustificacion": "..."}`;
+Responde ÚNICAMENTE con estas dúas etiquetas, sen texto adicional antes nin despois e sen usar JSON:
+<texto_corrixido>...</texto_corrixido>
+<xustificacion>...</xustificacion>`;
 
 const inputText = document.getElementById('inputText');
 const submitBtn = document.getElementById('submitBtn');
@@ -550,7 +551,7 @@ async function runCorrection() {
       },
       body: JSON.stringify({
         model: 'claude-sonnet-4-5',
-        max_tokens: 1000,
+        max_tokens: 8000,
         system: SYSTEM_PROMPT,
         messages: [{ role: 'user', content: text }]
       })
@@ -563,35 +564,22 @@ async function runCorrection() {
 
     const data = await response.json();
     const raw = data.content.map(b => b.text || '').join('');
-    const src = raw.replace(/^```json[\s]*/,'').replace(/```[\s]*$/,'').trim();
 
-    // Extract texto_corrixido: everything between its opening value quote and ", "xustificacion"
-    // Extract xustificacion: everything between its opening value quote and the final "}
-    // We find boundaries by searching for the literal key+delimiter strings
-    function getField(src, key) {
-      const needle = '"' + key + '"';
-      const ki = src.indexOf(needle);
-      if (ki === -1) return null;
-      let i = ki + needle.length;
-      while (i < src.length && (src[i] === ' ' || src[i] === ':')) i++;
-      if (src[i] !== '"') return null;
-      i++; // skip opening quote
-      const start = i;
-      while (i < src.length) {
-        if (src[i] === '\\') { i += 2; continue; } // skip escaped char e.g. \"
-        if (src[i] === '"') {
-          const next = src[i + 1];
-          if (next === ',' || next === ' ' || next === '}' || next === '\n' || next === '\r') break;
-        }
-        i++;
-      }
-      return src.slice(start, i);
+    if (data.stop_reason === 'max_tokens') throw new Error('O texto é longo de máis e a resposta quedou cortada. Proba a dividilo en partes.');
+
+    // The reply uses tags, not JSON, so quotes inside the text need no escaping
+    function getField(key) {
+      const open = '<' + key + '>';
+      const start = raw.indexOf(open);
+      const end = raw.indexOf('</' + key + '>', start);
+      if (start === -1 || end === -1) return null;
+      return raw.slice(start + open.length, end).trim();
     }
 
-    const corrixido     = getField(src, 'texto_corrixido');
-    const xustificacion = getField(src, 'xustificacion');
+    const corrixido     = getField('texto_corrixido');
+    const xustificacion = getField('xustificacion');
 
-    if (!corrixido) throw new Error('Non foi posible interpretar a resposta do modelo. RAW: ' + src.slice(0, 200));
+    if (!corrixido) throw new Error('Non foi posible interpretar a resposta do modelo. RAW: ' + escHtml(raw.slice(0, 200)));
     renderResult(corrixido, xustificacion || '');
 
   } catch (err) {
@@ -604,6 +592,9 @@ async function runCorrection() {
 }
 
 function normalizeQuotes(text) {
+  // Protect apostrophes first: between letters (L'Oréal) and before short years ('80)
+  text = text.replace(/(\p{L})['’](?=\p{L})/gu, '$1\u0001');
+  text = text.replace(/(^|[\s(])['‘’](?=\d\d(?!\d))(?![^\n]*['’](?!\p{L}))/gu, '$1\u0001');
   // Replace all quote variants with typographic curved double quotes
   // First handle angular quotes
   text = text.replace(/«/g, '“');
@@ -619,24 +610,14 @@ function normalizeQuotes(text) {
   // Also handle curly single quotes used as doubles
   text = text.replace(/‘/g, '“');
   text = text.replace(/’/g, '”');
+  // Restore apostrophes
+  text = text.replace(/\u0001/g, '’');
   return text;
 }
 
 let _lastCorrected = '';
 
 function renderResult(corrected, justification) {
-  // Unescape JSON escape sequences and strip trailing artefacts
-  function unescapeJson(s) {
-    return s
-      .replace(/\\"/g, '\"')      // \" -> "
-      .replace(/\\n/g, '\n')      // \n -> newline
-      .replace(/\\t/g, '\t')      // \t -> tab
-      .replace(/\\\\/g, '\\')  // \\ -> backslash
-      .replace(/[",\s]+$/, '')      // strip trailing ", or , artefacts
-      .trim();
-  }
-  corrected     = unescapeJson(corrected);
-  justification = justification ? unescapeJson(justification) : '';
   corrected = normalizeQuotes(corrected);
   _lastCorrected = corrected;
   outputArea.innerHTML = `
